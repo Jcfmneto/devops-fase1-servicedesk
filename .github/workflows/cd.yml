@@ -1,0 +1,153 @@
+name: CD
+
+# Entrega contínua: roda automaticamente quando o CI termina com sucesso na main.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  publish:
+    name: Publicar imagem versionada (GHCR)
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.ref.outputs.image }}
+      tag: ${{ steps.ref.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - id: ref
+        name: Define nome e tag da imagem
+        run: |
+          SHA=$(git rev-parse HEAD)
+          IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build e push (com SBOM e proveniência)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: |
+            APP_VERSION=${{ steps.ref.outputs.tag }}
+            GIT_SHA=${{ steps.ref.outputs.sha }}
+          tags: |
+            ${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}
+            ${{ steps.ref.outputs.image }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan da imagem publicada (Trivy)
+        run: |
+          docker run --rm "$TRIVY_IMAGE" image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            "${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}"
+      - name: Resumo
+        run: |
+          echo "### Imagem publicada" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${{ steps.ref.outputs.image }}:${{ steps.ref.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-staging:
+    name: Deploy em staging + testes de aceitação
+    needs: publish
+    runs-on: ubuntu-latest
+    environment:
+      name: staging
+    env:
+      IMAGE: ${{ needs.publish.outputs.image }}:${{ needs.publish.outputs.tag }}
+      APP_ENV: staging
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Deploy da imagem publicada (API + PostgreSQL + Prometheus)
+        run: MONITORING=1 ./scripts/deploy-local.sh
+      - name: Verifica monitoramento (Prometheus coletando a API)
+        run: |
+          for i in $(seq 1 30); do
+            curl -fsS 'http://localhost:9090/api/v1/query?query=up{job="servicedesk-api"}' | grep -q '"1"\]' && echo "Prometheus OK" && exit 0
+            sleep 2
+          done
+          exit 1
+      - name: Logs estruturados da API
+        if: always()
+        run: docker compose logs api --no-color > staging-api-logs.txt || true
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: staging-logs
+          path: staging-api-logs.txt
+
+  deploy-production:
+    name: Promover para produção (aprovação manual)
+    needs: [publish, deploy-staging]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    env:
+      SOURCE: ${{ needs.publish.outputs.image }}:${{ needs.publish.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Marca a imagem aprovada como "production" no GHCR
+        run: docker buildx imagetools create -t "${{ needs.publish.outputs.image }}:production" "$SOURCE"
+      - name: Credenciais AWS via OIDC (sem chaves fixas)
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      - name: Login no ECR
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Deploy no ECS Fargate (rollback automático)
+        if: vars.AWS_DEPLOY_ROLE_ARN != ''
+        run: |
+          TARGET="${{ steps.ecr.outputs.registry }}/servicedesk-prod-api:${{ needs.publish.outputs.tag }}"
+          docker buildx imagetools create -t "$TARGET" "$SOURCE"
+          ./scripts/deploy-ecs.sh prod "$TARGET"
+      - name: Resumo
+        run: |
+          if [ -n "${{ vars.AWS_DEPLOY_ROLE_ARN }}" ]; then
+            echo "Deploy realizado no ECS (prod) com a imagem ${{ needs.publish.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Imagem ${{ needs.publish.outputs.tag }} promovida para a tag production no GHCR." >> "$GITHUB_STEP_SUMMARY"
+            echo "Deploy no ECS desativado: defina a variável AWS_DEPLOY_ROLE_ARN (output do Terraform) para habilitar." >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -65,3 +65,27 @@ variable "db_username" {
   type    = string
   default = "servicedesk"
 }
+
+variable "alert_email" {
+  description = "E-mail que recebe os alertas do CloudWatch (vazio = sem assinatura)"
+  type        = string
+  default     = ""
+}
+
+variable "github_repository" {
+  description = "Repositório autorizado a fazer deploy via OIDC (owner/repo)"
+  type        = string
+  default     = "Jcfmneto/devops-fase1-servicedesk"
+}
+
+variable "create_github_oidc_provider" {
+  description = "Cria o provedor OIDC do GitHub (só um por conta AWS)"
+  type        = bool
+  default     = true
+}
+
+variable "certificate_arn" {
+  description = "ARN do certificado ACM para HTTPS no ALB (vazio = somente HTTP)"
+  type        = string
+  default     = ""
+}

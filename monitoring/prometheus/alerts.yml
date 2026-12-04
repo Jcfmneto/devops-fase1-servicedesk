@@ -1,0 +1,27 @@
+groups:
+  - name: servicedesk
+    rules:
+      - alert: ApiFora
+        expr: up{job="servicedesk-api"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "API do Service Desk sem responder ao Prometheus"
+      - alert: TaxaDeErros5xxAlta
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Mais de 5% das requisições com erro 5xx"
+      - alert: LatenciaP95Alta
+        expr: histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Latência p95 acima de 500 ms"
+      - alert: ChamadosCriticosAcumulados
+        expr: sum(tickets_por_status{status="aberto"}) > 50
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Mais de 50 chamados abertos sem atendimento"
