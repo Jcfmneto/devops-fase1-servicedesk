@@ -94,7 +94,8 @@ jobs:
       - name: Verifica monitoramento (Prometheus coletando a API)
         run: |
           for i in $(seq 1 30); do
-            curl -fsS 'http://localhost:9090/api/v1/query?query=up{job="servicedesk-api"}' | grep -q '"1"\]' && echo "Prometheus OK" && exit 0
+            R=$(curl -fsSG http://localhost:9090/api/v1/query --data-urlencode 'query=up{job="servicedesk-api"}' || true)
+            if grep -q '"1"\]' <<<"$R"; then echo "Prometheus coletando a API: $R"; exit 0; fi
             sleep 2
           done
           exit 1
