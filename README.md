@@ -1,65 +1,109 @@
-# Service Desk API — DevOps na Prática (Fase 1)
+# Service Desk API: DevOps na Prática
 
 API REST de chamados de suporte de TI usada como base para o projeto da disciplina
-**DevOps na Prática**. Esta fase cobre a **configuração do pipeline de Integração
-Contínua (GitHub Actions)**, **testes automatizados** e os **scripts de Infraestrutura como Código (Terraform/AWS)**.
+**DevOps na Prática** (PUCRS Online).
+
+| Fase | Escopo |
+|---|---|
+| **1. Configuração e automação inicial** | Pipeline de CI (GitHub Actions), testes automatizados, Infraestrutura como Código (Terraform/AWS) |
+| **2. Entrega contínua, monitoramento e segurança** | Pipeline de CD, containers com Docker/Compose, scripts de deploy (local e ECS), métricas e logs, segurança no pipeline (DevSecOps) |
+
+## Arquitetura do fluxo DevOps
+
+```
+ feature/* ──PR──▶ develop ──PR──▶ main
+                                   │
+            ┌──────────────── CI (ci.yml) ────────────────┐
+            │ lint (ruff + shellcheck)                     │
+            │ testes (pytest 3.12/3.13, cobertura ≥ 80%)   │
+            │ segurança (bandit, pip-audit, gitleaks)      │
+            │ terraform (fmt, validate, trivy config)      │
+            │ build + trivy image + integração c/ Postgres │
+            └──────────────────────┬───────────────────────┘
+                                   │ sucesso na main
+            ┌──────────────── CD (cd.yml) ────────────────┐
+            │ publish: imagem versionada no GHCR           │
+            │          (sha-xxxxxxx, SBOM, proveniência)   │
+            │ deploy-staging: compose + smoke/E2E + métricas│
+            │ deploy-production: aprovação manual ▶ tag     │
+            │   "production" ▶ ECS Fargate (via OIDC)       │
+            └──────────────────────────────────────────────┘
+```
 
 ## Estrutura
 
 ```
-app/                  Código da API (FastAPI)
-tests/                Testes automatizados (pytest) — unidade e API
-infra/terraform/      Provisionamento AWS: VPC, ALB, ECS Fargate, ECR, RDS, Secrets Manager
-.github/workflows/    Pipeline de CI (lint, testes, terraform validate, build Docker)
-Dockerfile            Imagem da aplicação
+app/                  API FastAPI (repositório em memória ou PostgreSQL, métricas, logs JSON)
+tests/                pytest: unidade, API, persistência SQL e observabilidade
+scripts/              deploy-local.sh, deploy-ecs.sh, rollback-ecs.sh, smoke-test.sh, security-scan.sh
+monitoring/           Prometheus (scrape + regras de alerta) e Grafana (datasource + dashboard)
+infra/terraform/      VPC, ALB, ECS Fargate, ECR, RDS, Secrets Manager, CloudWatch (alarmes/dashboard), OIDC do GitHub
+.github/workflows/    ci.yml (integração contínua) e cd.yml (entrega contínua)
+Dockerfile            Imagem multi-stage, usuário sem privilégios, healthcheck
+docker-compose.yml    API + PostgreSQL (+ Prometheus e Grafana no perfil "monitoring")
 ```
 
-## Executar localmente
+## Executar
 
 ```bash
+# desenvolvimento
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-uvicorn app.main:app --reload        # http://localhost:8000/docs
-pytest --cov                          # testes + cobertura
-```
+pytest --cov                                   # 27 testes, cobertura de 99%
 
-## Docker
+# deploy completo em contêineres (build + compose + smoke test)
+./scripts/deploy-local.sh
+MONITORING=1 ./scripts/deploy-local.sh         # + Prometheus (9090) e Grafana (3000)
+IMAGE=ghcr.io/jcfmneto/devops-fase1-servicedesk:latest ./scripts/deploy-local.sh   # imagem publicada
+./scripts/deploy-local.sh down                 # derruba tudo
 
-```bash
-docker build -t servicedesk-api .
-docker run -p 8000:8000 servicedesk-api
+# verificações de segurança iguais às do pipeline
+./scripts/security-scan.sh
 ```
 
 ## Endpoints
 
 | Método | Rota | Descrição |
 |---|---|---|
-| GET | `/health` | Health check (usado pelo ALB e pelo smoke test) |
+| GET | `/health` | Liveness (ALB, HEALTHCHECK do contêiner) |
+| GET | `/ready` | Readiness: verifica o banco (503 se indisponível) |
+| GET | `/metrics` | Métricas Prometheus (requisições, latência, chamados por status) |
 | POST | `/tickets` | Abre um chamado (SLA calculado pela prioridade) |
 | GET | `/tickets?status=` | Lista chamados, com filtro opcional |
 | GET | `/tickets/{id}` | Detalha um chamado |
-| PATCH | `/tickets/{id}/status` | Altera status (respeita as transições permitidas) |
+| PATCH | `/tickets/{id}/status` | Altera o status (respeita as transições permitidas) |
 | DELETE | `/tickets/{id}` | Remove um chamado |
 
-## Pipeline de CI
+## Entrega contínua (CD)
 
-Executado a cada push/PR em `main`, `develop` e `feature/**`:
+1. **publish**: build com Buildx, push para o GitHub Container Registry com a tag imutável `sha-<commit>` + `latest`, SBOM e atestado de proveniência, e scan Trivy da imagem publicada.
+2. **deploy-staging**: o environment `staging` sobe a imagem publicada com PostgreSQL e Prometheus, roda o smoke/E2E test (`scripts/smoke-test.sh`), confere se o Prometheus está coletando métricas e guarda os logs JSON como artefato.
+3. **deploy-production**: o environment `production` (com revisores obrigatórios) promove a mesma imagem para a tag `production`. Se a variável `AWS_DEPLOY_ROLE_ARN` estiver definida, assume a role via OIDC (sem chaves fixas), copia a imagem para o ECR e executa `scripts/deploy-ecs.sh`, que registra uma nova revisão da task definition, espera o serviço estabilizar, roda o smoke test no ALB e **faz rollback automático** em caso de falha.
 
-1. **lint** — `ruff check` e `ruff format --check`
-2. **test** — pytest em matriz Python 3.11/3.12, cobertura mínima de 80%, relatórios JUnit/Cobertura publicados como artefatos
-3. **terraform** — `fmt -check`, `init -backend=false`, `validate`
-4. **build** — build da imagem Docker e smoke test no endpoint `/health`
-
-## Infraestrutura (Terraform)
+### Habilitar o deploy na AWS
 
 ```bash
 cd infra/terraform
-cp terraform.tfvars.example terraform.tfvars
-terraform init
-terraform plan -out=tfplan
-terraform apply tfplan
+terraform init && terraform apply -var environment=prod -var alert_email=voce@exemplo.com
+terraform output github_deploy_role_arn       # copiar para a variável AWS_DEPLOY_ROLE_ARN
 ```
 
-Recursos: VPC com 2 AZs (sub-redes públicas e privadas, IGW, NAT), Application Load
-Balancer, ECS Fargate com auto scaling por CPU, ECR com scan de imagens, RDS PostgreSQL
-16 criptografado em sub-rede privada, senha no Secrets Manager e logs no CloudWatch.
+No GitHub, em Settings › Environments › production, adicione o revisor obrigatório e a variável `AWS_DEPLOY_ROLE_ARN`.
+
+## Monitoramento e logs
+
+- **Logs estruturados em JSON** com `request_id`, rota, status e duração (CloudWatch Logs no ECS; um *metric filter* transforma logs `ERROR` em métrica).
+- **Métricas Prometheus** em `/metrics` e dashboard Grafana provisionado automaticamente.
+- **Alertas**: Prometheus (API fora, 5xx > 5%, p95 > 500 ms, fila de chamados) e CloudWatch (5xx no ALB, p95, tarefas sem saúde, CPU/memória do ECS, espaço no RDS) com notificação por SNS/e-mail.
+
+## Segurança (DevSecOps)
+
+| Etapa | Ferramenta |
+|---|---|
+| SAST | bandit |
+| Dependências | pip-audit |
+| Segredos no histórico | gitleaks |
+| IaC e Dockerfile | trivy config |
+| Imagem do contêiner | trivy image (falha em HIGH/CRITICAL com correção disponível) |
+| Runtime | usuário não-root, filesystem somente leitura, `cap_drop: ALL`, `no-new-privileges` |
+| Nuvem | OIDC sem chaves de acesso fixas, segredos no Secrets Manager, banco e containers em sub-redes privadas |
