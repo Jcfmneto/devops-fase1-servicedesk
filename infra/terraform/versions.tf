@@ -14,7 +14,7 @@ terraform {
   # Estado remoto (habilitar após criar o bucket/tabela de lock):
   # backend "s3" {
   #   bucket         = "servicedesk-tfstate"
-  #   key            = "fase1/terraform.tfstate"
+  #   key            = "servicedesk/terraform.tfstate"
   #   region         = "us-east-1"
   #   dynamodb_table = "servicedesk-tflock"
   #   encrypt        = true

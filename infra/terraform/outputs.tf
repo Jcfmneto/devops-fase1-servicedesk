@@ -15,3 +15,12 @@ output "db_endpoint" {
   value     = aws_db_instance.main.address
   sensitive = true
 }
+
+output "github_deploy_role_arn" {
+  description = "Valor da variável AWS_DEPLOY_ROLE_ARN no environment production do GitHub"
+  value       = aws_iam_role.github_deploy.arn
+}
+
+output "cloudwatch_dashboard" {
+  value = "https://${var.aws_region}.console.aws.amazon.com/cloudwatch/home#dashboards:name=${aws_cloudwatch_dashboard.main.dashboard_name}"
+}

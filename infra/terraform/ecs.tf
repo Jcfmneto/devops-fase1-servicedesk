@@ -59,9 +59,21 @@ resource "aws_ecs_task_definition" "app" {
     portMappings = [{ containerPort = var.container_port, protocol = "tcp" }]
     environment = [
       { name = "APP_VERSION", value = var.image_tag },
+      { name = "APP_ENV", value = var.environment },
       { name = "DB_HOST", value = aws_db_instance.main.address },
+      { name = "DB_USER", value = var.db_username },
+      { name = "DB_NAME", value = aws_db_instance.main.db_name },
     ]
-    secrets = [{ name = "DB_PASSWORD", valueFrom = aws_secretsmanager_secret.db.arn }]
+    secrets                = [{ name = "DB_PASSWORD", valueFrom = aws_secretsmanager_secret.db.arn }]
+    readonlyRootFilesystem = true
+    linuxParameters        = { capabilities = { drop = ["ALL"] } }
+    healthCheck = {
+      command     = ["CMD-SHELL", "python -c \"import urllib.request;urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval    = 15
+      timeout     = 3
+      retries     = 3
+      startPeriod = 10
+    }
     logConfiguration = {
       logDriver = "awslogs"
       options = {
@@ -95,6 +107,11 @@ resource "aws_ecs_service" "app" {
   deployment_circuit_breaker {
     enable   = true
     rollback = true
+  }
+
+  # o pipeline de CD registra novas revisões da task definition; o Terraform não deve desfazê-las
+  lifecycle {
+    ignore_changes = [task_definition]
   }
 
   depends_on = [aws_lb_listener.http]
