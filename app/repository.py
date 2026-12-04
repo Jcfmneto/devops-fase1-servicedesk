@@ -10,7 +10,7 @@ class TransicaoInvalida(Exception):
 
 
 class TicketRepository:
-    """Repositório em memória (na fase 2 será substituído pelo RDS PostgreSQL)."""
+    """Repositório em memória (desenvolvimento local e testes). Em produção usa-se o SqlTicketRepository."""
 
     def __init__(self) -> None:
         self._dados: Dict[int, Ticket] = {}
